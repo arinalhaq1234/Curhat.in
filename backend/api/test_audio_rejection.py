@@ -185,3 +185,34 @@ class AudioRejectionBackendTests(TestCase):
         self.assertNotIn("alasan", response.data["data"])
         self.assertNotIn("valid", response.data["data"])
         self.generate.assert_called_once()
+
+
+class AudioAcousticLabelTests(SimpleTestCase):
+    def test_singing_acoustic_label_cannot_be_reported_as_presentation(self):
+        for sound in ('nyanyian', 'musik'):
+            with self.subTest(sound=sound):
+                result = services.validasi_hasil_analisis({
+                    **penolakan('materi_tanpa_curhat'), 'jenis_suara': sound,
+                }, dari_audio=True)
+                self.assertEqual(result['pesan'], services.ALASAN_PENOLAKAN_AUDIO['musik_dominan'])
+                self.assertNotIn('presentasi', result['pesan'])
+                self.assertNotIn('jenis_suara', result)
+
+    def test_unknown_acoustic_evidence_does_not_claim_presentation(self):
+        result = services.validasi_hasil_analisis({
+            **penolakan('materi_tanpa_curhat'), 'jenis_suara': 'tidak_jelas',
+        }, dari_audio=True)
+        self.assertEqual(result['pesan'], services.ALASAN_PENOLAKAN_AUDIO['bukan_curhat'])
+
+    def test_invalid_sound_label_is_a_bad_ai_response(self):
+        for sound in (None, [], 'unknown', True):
+            with self.subTest(sound=sound), self.assertRaises(ValueError):
+                services.validasi_hasil_analisis({
+                    **penolakan('musik_dominan'), 'jenis_suara': sound,
+                }, dari_audio=True)
+
+    def test_silence_acoustic_label_cannot_be_reported_as_presentation(self):
+        result = services.validasi_hasil_analisis({
+            **penolakan('materi_tanpa_curhat'), 'jenis_suara': 'hening',
+        }, dari_audio=True)
+        self.assertEqual(result['pesan'], services.ALASAN_PENOLAKAN_AUDIO['hening'])

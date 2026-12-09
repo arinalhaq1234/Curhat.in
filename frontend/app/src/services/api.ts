@@ -14,37 +14,62 @@ export const getCachedCurhatHistory = (token: string, page = 1, jenis?: CurhatHi
 
 export class ApiError extends Error {
   status: number;
+  code?: string;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
 // Pesan pengguna menjelaskan kendala yang diketahui dan tindakan berikutnya.
 // Detail protokol/exception tetap menjadi urusan log pengembang.
-export function formatCurhatFailure(message: string, status: number | undefined, audio: boolean) {
+export function formatCurhatFailure(message: string, status: number | undefined, audio: boolean, code?: string) {
   const saved = audio ? 'Rekamanmu tetap tersimpan.' : 'Ceritamu tetap tersimpan.';
-  const retry = 'Silakan tekan Coba Analisis Lagi beberapa saat lagi.';
-  if (status === 504 || /deadline|timed? ?out|batas waktu/i.test(message)) {
-    return `Layanan AI belum selesai menganalisis hingga batas waktu layanan tercapai. ${saved} ${retry}`;
+  const retry = 'Tunggu beberapa saat, lalu tekan Coba Analisis Lagi.';
+  const known: Record<string, string> = {
+    AI_DAILY_QUOTA: 'Kuota harian layanan AI sudah tercapai.',
+    AI_QUOTA_EXCEEDED: 'Kuota penggunaan layanan AI sudah tercapai.',
+    AI_RATE_LIMIT: 'Batas permintaan atau jumlah data yang diproses layanan AI dalam waktu singkat sedang tercapai.',
+    AI_USAGE_LIMIT: 'Batas penggunaan layanan AI sedang tercapai. Penyedia belum memberikan detail apakah batas frekuensi permintaan atau kuota.',
+    AI_BUSY: 'Layanan AI sedang sibuk atau sementara tidak tersedia.',
+    AI_TIMEOUT: 'Layanan AI belum memberikan hasil hingga batas waktu layanan tercapai.',
+    AI_CONNECTION: 'Server Curhat.in belum dapat terhubung ke layanan AI.',
+    AI_UPSTREAM_ERROR: 'Layanan AI mengalami kesalahan saat memproses analisis.',
+    AI_CONFIGURATION: 'Konfigurasi akses layanan AI di server perlu diperiksa oleh pengelola.',
+    SAVE_FAILED: 'Hasil analisis belum dapat disimpan ke database.',
+    AI_INVALID_RESPONSE: 'Jawaban dari AI tidak valid atau belum lengkap.',
+    SERVER_ERROR: 'Server Curhat.in mengalami kesalahan saat memproses analisis.',
+    SERVICE_UNAVAILABLE: 'Layanan analisis sementara tidak tersedia. Penyebab pastinya belum dapat dipastikan oleh aplikasi.',
+  };
+  if (code && known[code]) {
+    const action = code === 'AI_DAILY_QUOTA'
+      ? 'Coba lagi setelah kuota tersedia kembali atau hubungi pengelola aplikasi.'
+      : code === 'AI_CONFIGURATION' || code === 'AI_QUOTA_EXCEEDED'
+        ? 'Silakan hubungi pengelola aplikasi.' : retry;
+    return `${known[code]} ${saved} ${action}`;
   }
-  if (status === 429 || /batas penggunaan|kuota|resource_exhausted|rate limit/i.test(message)) {
-    return `Layanan AI sedang mencapai batas penggunaan. ${saved} Tunggu beberapa saat, lalu tekan Coba Analisis Lagi.`;
+  if (status === 504 || status === 524 || /deadline|timed? ?out|batas waktu/i.test(message)) {
+    return `Server Curhat.in belum memberikan respons hingga batas waktu tunggu tercapai. Penyebab keterlambatan belum dapat dipastikan. ${saved} ${retry}`;
+  }
+  if (status === 429) {
+    return `Permintaan sedang dibatasi. Jenis batasnya belum dapat dipastikan oleh aplikasi. ${saved} ${retry}`;
   }
   if (/belum dapat disimpan|gagal.*menyimpan.*analisis/i.test(message)) {
-    return `Hasil analisis belum berhasil disimpan oleh layanan. ${saved} ${retry}`;
+    return `Hasil analisis belum dapat disimpan ke database. ${saved} ${retry}`;
   }
   if (/hasil analisis AI tidak valid|respons analisis.*tidak valid/i.test(message)) {
-    return `Jawaban dari AI belum dapat ditampilkan dengan lengkap. ${saved} ${retry}`;
+    return `Jawaban dari AI tidak valid atau belum lengkap. ${saved} ${retry}`;
   }
   if (status === 403) return `Akunmu belum diizinkan mengakses layanan ini. ${saved} Coba masuk kembali menggunakan akun pemilik cerita.`;
   if (status === 413) return `Ukuran rekaman melebihi batas pengiriman 15 MB. ${saved} Rekam ulang dengan durasi lebih singkat.`;
-  if (/fetch failed|network request failed|failed to fetch|network error|unexpected end of stream/i.test(message)) {
-    return `Koneksi ke layanan terputus atau layanan tidak dapat dijangkau. ${saved} Periksa koneksi internet, lalu tekan Coba Analisis Lagi.`;
+  if (/fetch failed|network request failed|failed to fetch|network error|unexpected end of stream|ECONNRESET|ECONNREFUSED|ENOTFOUND/i.test(message)) {
+    return `Aplikasi belum dapat terhubung ke server Curhat.in atau koneksinya terputus. ${saved} Periksa koneksi internet, lalu tekan Coba Analisis Lagi.`;
   }
-  const noRepeat = audio ? 'Kamu tidak perlu merekam ulang.' : 'Kamu tidak perlu mengetik ulang.';
-  return `Analisis belum berhasil karena ada kendala pada layanan. ${saved} ${noRepeat} Tunggu beberapa saat, lalu tekan Coba Analisis Lagi.`;
+  if (status === 500) return `Server Curhat.in mengalami kesalahan saat memproses analisis. ${saved} ${retry}`;
+  if (status === 502) return `Server belum menerima respons analisis yang dapat digunakan. ${saved} ${retry}`;
+  return `Layanan analisis belum dapat menyelesaikan permintaan. Penyebab pastinya belum dapat dipastikan oleh aplikasi. ${saved} ${retry}`;
 }
 
 export async function apiRequest(
@@ -59,7 +84,13 @@ export async function apiRequest(
     },
   });
 
-  const data = await response.json();
+  let data: any;
+  try {
+    data = JSON.parse(await response.text());
+  } catch {
+    if (!response.ok) throw new ApiError('Server belum memberikan respons yang dapat dibaca.', response.status);
+    throw new ApiError('Respons analisis dari server tidak valid.', response.status, 'AI_INVALID_RESPONSE');
+  }
 
   if (!response.ok) {
     let message = "Terjadi kesalahan saat memproses permintaan.";
@@ -76,7 +107,8 @@ export async function apiRequest(
 
     throw new ApiError(
       message,
-      response.status
+      response.status,
+      typeof data?.code === 'string' ? data.code : undefined
     );
   }
 
@@ -354,13 +386,14 @@ export async function sendAudioCurhat(
       message = data.errors.audio.join(' ');
     }
 
-    throw new ApiError(message, response.status);
+    throw new ApiError(message, response.status, typeof data?.code === 'string' ? data.code : undefined);
   }
 
   if (data?.success === false) {
     throw new ApiError(
       typeof data.message === 'string' ? data.message : 'Analisis rekaman belum berhasil.',
-      response.status
+      response.status,
+      typeof data?.code === 'string' ? data.code : undefined
     );
   }
 

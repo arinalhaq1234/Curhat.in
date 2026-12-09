@@ -12,13 +12,18 @@ from io import BytesIO
 
 from google import genai
 from google.genai import errors, types
+from httpx import TimeoutException
 from imageio_ffmpeg import get_ffmpeg_exe
+
+from .analysis_errors import usage_limit_code
 
 
 # Pertahankan model proyek. Client baru dibuat saat analisis sungguhan diminta,
 # sehingga health-check dan tes tidak membutuhkan API key.
 MODEL_NAME = "gemini-3.8-flash"
 client = None
+AI_ATTEMPT_TIMEOUT_MS = 45_000
+AI_TOTAL_BUDGET_SECONDS = 90
 
 KATEGORI_EMOSI = {
     "cemas": "Cemas",
@@ -45,8 +50,8 @@ AUDIO_MIME_TYPES = {
 # menerima pesan penolakan yang sama bentuknya, tanpa field baru pada API.
 ALASAN_PENOLAKAN_AUDIO = {
     "musik_dominan": (
-        "Rekaman berisi lagu atau musik sehingga ucapan tidak dapat dianalisis. "
-        "Matikan musik latar, lalu rekam ulang."
+        "Rekaman terdeteksi berisi nyanyian, lagu, atau musik yang dominan, bukan cerita pribadi yang diucapkan. "
+        "Ceritakan pengalaman dan perasaanmu dengan berbicara, lalu rekam ulang."
     ),
     "suara_tidak_jelas": (
         "Ucapan dalam rekaman kurang jelas sehingga tidak dapat dianalisis. "
@@ -77,6 +82,15 @@ ALASAN_PENOLAKAN_AUDIO = {
 
 class InputCurhatError(ValueError):
     """Input belum dapat dianalisis; backend mengembalikan 400 tanpa menyimpan."""
+
+
+class AnalysisUnavailableError(RuntimeError):
+    """Simpan status layanan tanpa menyertakan isi respons privat Gemini."""
+
+    def __init__(self, upstream_status, public_code=None):
+        super().__init__("Analisis belum bisa diproses. Silakan coba lagi nanti.")
+        self.upstream_status = upstream_status
+        self.public_code = public_code
 
 
 INSTRUKSI_REKOMENDASI = """
@@ -308,6 +322,12 @@ GERBANG WAJIB SEBELUM ANALISIS:
   pelan tetapi masih jelas tetap valid; jangan menolak berdasarkan volume saja.
 
 ALASAN PENOLAKAN HARUS SPESIFIK:
+- Dengarkan cara suara dihasilkan, bukan hanya teks lirik. Nyanyian tanpa alat
+  musik (a cappella), senandung bernada, dan orang menyanyikan lirik tetap
+  jenis_suara=nyanyian dan alasan=musik_dominan. Jangan menyebutnya presentasi
+  atau pembacaan materi meskipun liriknya panjang, berulang, atau seperti puisi.
+- Nyanyian/lagu yang hanya dikutip sebentar dalam cerita pribadi tidak otomatis
+  menolak seluruh rekaman; tetap analisis cerita pribadi yang jelas.
 - Pilih alasan yang didukung isi rekaman, bukan nama file, ekstensi, atau tebakan.
   Jika ada beberapa gangguan, pilih penyebab utama yang menghalangi pemahaman.
 - Jika suara keramaian, percakapan orang di sekitar, kendaraan, atau mesin
@@ -351,9 +371,14 @@ JANGAN SALAH MENOLAK CERITA PRIBADI:
   dikategorikan Bahagia. Jangan menolaknya karena bukan cerita masalah.
 
 FORMAT PENOLAKAN INTERNAL:
-Jika ditolak, keluarkan hanya objek JSON dengan tepat tiga field:
+Jika ditolak, keluarkan hanya objek JSON dengan tepat empat field:
 valid berupa boolean false, alasan berupa satu kode yang terdaftar, dan pesan
-berupa string penjelasan spesifik yang tidak kosong. Jangan mengisi empat field
+berupa string penjelasan spesifik yang tidak kosong. Tambahkan jenis_suara,
+salah satu dari: ucapan, nyanyian, musik, hening, tidak_jelas.
+materi_tanpa_curhat hanya boleh untuk jenis_suara=ucapan yang berisi materi
+informatif; nyanyian tidak boleh masuk kategori itu. Jika jenis rekamannya
+tidak dapat dipastikan, gunakan jenis_suara=tidak_jelas dan jangan mengklaim
+pengguna sedang presentasi. Jangan mengisi empat field
 analisis saat input ditolak. Acuan kode dan pesan:
 """.strip() + "\n" + "\n".join(
     f"- {alasan}: {pesan}" for alasan, pesan in ALASAN_PENOLAKAN_AUDIO.items()
@@ -361,6 +386,7 @@ analisis saat input ditolak. Acuan kode dan pesan:
     {
         "valid": False,
         "alasan": "musik_dominan",
+        "jenis_suara": "nyanyian",
         "pesan": ALASAN_PENOLAKAN_AUDIO["musik_dominan"],
     },
     ensure_ascii=False,
@@ -397,7 +423,7 @@ def _get_client():
 
 
 def generate_with_retry(contents, maksimal_percobaan=3, *, system_instruction=None):
-    """Coba model utama, lalu cadangan hanya untuk status API 429/503."""
+    """Utama dan satu cadangan, dengan batas tunggu SDK serta anggaran bersama."""
     if type(maksimal_percobaan) is not int or maksimal_percobaan < 1:
         raise ValueError("Jumlah percobaan harus berupa bilangan bulat positif.")
 
@@ -407,18 +433,23 @@ def generate_with_retry(contents, maksimal_percobaan=3, *, system_instruction=No
         models = [MODEL_NAME, "gemini-3.1-flash-lite"]
     models = models[:min(maksimal_percobaan, 2)]
     logger = logging.getLogger(__name__)
+    deadline = time.monotonic() + AI_TOTAL_BUDGET_SECONDS
 
     for percobaan, model in enumerate(models, start=1):
+        started_at = time.monotonic()
+        remaining_ms = int((deadline - started_at) * 1000)
+        if remaining_ms <= 0:
+            raise TimeoutException("Batas waktu analisis AI tercapai.")
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             response_mime_type="application/json",
             http_options=types.HttpOptions(
-                # Tunggu respons layanan; tidak ada cutoff lokal 25/40 detik.
-                timeout=None,
+                # Milidetik. SDK menerapkan timeout I/O dan X-Server-Timeout.
+                # Percobaan kedua tidak mendapat waktu melebihi sisa anggaran.
+                timeout=min(AI_ATTEMPT_TIMEOUT_MS, remaining_ms),
                 retry_options=types.HttpRetryOptions(attempts=1),
             ),
         )
-        started_at = time.monotonic()
         try:
             response = gemini.models.generate_content(
                 model=model,
@@ -432,17 +463,20 @@ def generate_with_retry(contents, maksimal_percobaan=3, *, system_instruction=No
             return response
         except Exception as error:
             status_code = error.code if isinstance(error, errors.APIError) else None
+            public_code = usage_limit_code(error) if status_code == 429 else None
             logger.warning(
-                "Gemini model=%s attempt=%d duration_ms=%d status=%s",
+                "Gemini model=%s attempt=%d duration_ms=%d status=%s reason=%s",
                 model, percobaan, int((time.monotonic() - started_at) * 1000),
                 status_code if status_code is not None else type(error).__name__,
+                public_code or "-",
             )
-            if status_code not in (429, 503):
+            timed_out = isinstance(error, TimeoutException) or status_code in (408, 504)
+            if not timed_out and status_code not in (429, 503):
                 raise
             if percobaan == len(models):
-                raise RuntimeError(
-                    "Analisis belum bisa diproses. Silakan coba lagi nanti."
-                ) from None
+                if timed_out:
+                    raise
+                raise AnalysisUnavailableError(status_code, public_code) from None
 
     raise RuntimeError("Analisis belum bisa diproses. Silakan coba lagi nanti.")
 
@@ -501,12 +535,20 @@ def validasi_hasil_analisis(hasil, dari_audio=False):
         field_penolakan = {"valid", "pesan"}
         if dari_audio and "alasan" in hasil:
             field_penolakan.add("alasan")
+        if dari_audio and "jenis_suara" in hasil:
+            field_penolakan.add("jenis_suara")
         if set(hasil) != field_penolakan:
             raise ValueError("Struktur penolakan input AI tidak valid.")
         pesan = hasil["pesan"]
         if not isinstance(pesan, str) or not pesan.strip():
             raise ValueError("Pesan penolakan input AI tidak valid atau kosong.")
         if dari_audio:
+            jenis_suara = hasil.get("jenis_suara")
+            if "jenis_suara" in hasil and (
+                not isinstance(jenis_suara, str)
+                or jenis_suara not in {"ucapan", "nyanyian", "musik", "hening", "tidak_jelas"}
+            ):
+                raise ValueError("Jenis suara penolakan audio tidak valid.")
             if "alasan" in hasil:
                 alasan = hasil["alasan"]
                 if (
@@ -515,6 +557,13 @@ def validasi_hasil_analisis(hasil, dari_audio=False):
                 ):
                     raise ValueError("Kode alasan penolakan audio tidak valid.")
                 pesan = ALASAN_PENOLAKAN_AUDIO[alasan.strip()]
+                # Label akustik baru tidak boleh berubah menjadi klaim presentasi.
+                if jenis_suara in {"nyanyian", "musik"}:
+                    pesan = ALASAN_PENOLAKAN_AUDIO["musik_dominan"]
+                elif jenis_suara == "hening":
+                    pesan = ALASAN_PENOLAKAN_AUDIO["hening"]
+                elif jenis_suara == "tidak_jelas" and alasan.strip() == "materi_tanpa_curhat":
+                    pesan = ALASAN_PENOLAKAN_AUDIO["bukan_curhat"]
             # Kompatibel dengan penolakan lama dua field. Kode baru diterjemahkan
             # menjadi pesan spesifik, bukan ditambahkan pada kontrak publik.
             return {"valid": False, "pesan": pesan.strip()}

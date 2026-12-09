@@ -5,6 +5,7 @@ import { getCurhatHistory, getCurhatHistoryDetail } from './api';
 export type Draft = {
   kind: 'text' | 'audio'; text?: string; uri?: string; duration?: number;
   revision: number; baseline?: number[]; uploadName?: string;
+  segments?: { uri: string; duration: number }[];
 };
 export async function draftOwner() {
   const token = await getAccessToken();

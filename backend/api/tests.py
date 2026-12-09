@@ -262,11 +262,11 @@ class GeminiFunctionTests(SimpleTestCase):
             errors.ClientError(429, {"error": {"status": "RESOURCE_EXHAUSTED"}}),
             respons_ai(hasil_contoh()),
         ]
-        with patch("api.services.time.monotonic", side_effect=[0, 0, 0, 26, 26, 26, 26]):
+        with patch("api.services.time.monotonic", side_effect=[0, 0, 66, 66, 66]):
             services.analisis_teks("Aku sedih.")
         first, second = [item.kwargs["config"].http_options for item in self.generate.call_args_list]
-        self.assertEqual(first.timeout, 25_000)
-        self.assertEqual(second.timeout, 14_000)
+        self.assertEqual(first.timeout, 45_000)
+        self.assertEqual(second.timeout, 24_000)
         self.assertEqual(first.retry_options.attempts, 1)
         self.assertEqual(second.retry_options.attempts, 1)
 

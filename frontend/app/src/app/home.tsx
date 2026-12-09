@@ -1,6 +1,7 @@
-import { draftOwner, readDraft, Draft } from '@/services/drafts';
+import { draftOwner, type Draft } from '@/services/drafts';
+import { loadHomeDrafts, watchHomeDrafts } from '@/services/homeDrafts';
 import { getAccessToken } from '@/services/session';
-import { ApiError, getCurhatHistory, getCurhatHistoryDetail } from '@/services/api';
+import { ApiError, getProfile, getCurhatHistory, getCurhatHistoryDetail } from '@/services/api';
 import { Ionicons } from '@expo/vector-icons';
 import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useRef, useState } from 'react';
@@ -23,7 +24,9 @@ type LatestHistory = {
 
 export default function HomeScreen() {
   const insets = useSafeAreaInsets();
+  const [username, setUsername] = useState('');
   const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [draftError, setDraftError] = useState('');
   const [checkingSession, setCheckingSession] = useState(true);
   const [latestHistory, setLatestHistory] = useState<LatestHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(true);
@@ -33,7 +36,7 @@ export default function HomeScreen() {
   const openingRef = useRef(false);
 
   const loadLatestHistory = useCallback(async () => {
-    setDrafts([]);
+    setUsername('');
     const requestId = ++requestIdRef.current;
     setHistoryLoading(true);
     setHistoryError('');
@@ -51,13 +54,18 @@ export default function HomeScreen() {
       }
       hasSession = true;
       setCheckingSession(false);
-       const owner = await draftOwner();
-       const saved = [readDraft(owner, 'text'), readDraft(owner, 'audio')]
-         .filter((draft): draft is Draft => !!draft && (draft.kind === 'audio' ? !!draft.uri : !!draft.text?.trim()));
-       if (requestId !== requestIdRef.current) return;
-       setDrafts(saved);
-
-      const response = await getCurhatHistory(accessToken);
+      const [profileResult, historyResult] = await Promise.allSettled([
+        getProfile(accessToken), getCurhatHistory(accessToken),
+      ]);
+      if (requestId !== requestIdRef.current) return;
+      if (profileResult.status === 'fulfilled') {
+        const profile = profileResult.value.data ?? profileResult.value;
+        if (typeof profile?.username === 'string') setUsername(profile.username.trim());
+      } else if (profileResult.reason instanceof ApiError && profileResult.reason.status === 401) {
+        throw profileResult.reason;
+      }
+      if (historyResult.status === 'rejected') throw historyResult.reason;
+      const response = historyResult.value;
       if (requestId !== requestIdRef.current) return;
       if (response?.success !== true || !Array.isArray(response.data?.results)) {
         throw new Error('Daftar riwayat dari server tidak valid.');
@@ -80,8 +88,30 @@ export default function HomeScreen() {
   }, []);
 
   useFocusEffect(useCallback(() => {
+    let active = true;
+    let draftRequest = 0;
+    let stopWatching = () => {};
+    setDrafts([]);
+    setDraftError('');
     void loadLatestHistory();
+    void draftOwner().then(owner => {
+      if (!active) return;
+      const refreshDrafts = async () => {
+        const request = ++draftRequest;
+        const result = await loadHomeDrafts(owner);
+        if (!active || request !== draftRequest) return;
+        setDrafts(result.drafts);
+        setDraftError(result.error ?? '');
+      };
+      stopWatching = watchHomeDrafts(owner, () => { void refreshDrafts(); });
+      void refreshDrafts();
+    }).catch(() => {
+      if (active) setDraftError('Draft belum dapat dimuat. Silakan masuk kembali untuk membuka cerita akunmu.');
+    });
     return () => {
+      active = false;
+      draftRequest += 1;
+      stopWatching();
       requestIdRef.current += 1;
       openingRef.current = false;
     };
@@ -164,7 +194,7 @@ export default function HomeScreen() {
         <View style={styles.header}>
           <View>
             <Text style={styles.greeting}>
-              Halo 👋
+              Halo{username ? `, ${username}` : ''} 👋
             </Text>
 
             <Text style={styles.title}>
@@ -184,6 +214,7 @@ export default function HomeScreen() {
           </Text>
         </View>
 
+        {!!draftError && <Text accessibilityRole="alert" style={styles.draftDescription}>{draftError}</Text>}
         {drafts.map(draft => (
           <View key={draft.kind} style={styles.draftCard}>
             <View style={styles.draftHeader}>

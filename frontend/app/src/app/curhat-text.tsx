@@ -186,15 +186,15 @@ export default function CurhatTextScreen() {
 
       if (isConnectionError) {
         setError(
-          formatCurhatFailure(message, error?.status, false)
+          formatCurhatFailure(message, error?.status, false, error?.code)
         );
       } else if (error?.status === 429) {
         setError(
-          formatCurhatFailure(message, error.status, false)
+          formatCurhatFailure(message, error?.status, false, error?.code)
         );
       } else if (error?.status === 500) {
         setError(
-          formatCurhatFailure(message, error.status, false)
+          formatCurhatFailure(message, error?.status, false, error?.code)
         );
       } else if (
         error?.status === 502 ||
@@ -202,7 +202,7 @@ export default function CurhatTextScreen() {
         error?.status === 504
       ) {
         setError(
-          formatCurhatFailure(message, error.status, false)
+          formatCurhatFailure(message, error?.status, false, error?.code)
         );
       } else {
         setError(

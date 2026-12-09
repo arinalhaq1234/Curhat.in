@@ -21,15 +21,16 @@ from rest_framework.pagination import PageNumberPagination
 from mutagen import MutagenError
 from mutagen.mp4 import MP4
 from google.genai.errors import APIError as GeminiAPIError
-from httpx import TimeoutException
+from httpx import RequestError, TimeoutException
 
 from .models import GoogleIdentity, RiwayatCurhat
+from .analysis_errors import usage_limit_code
 from .serializers import (
     RegisterSerializer,
     RiwayatCurhatSerializer,
     RiwayatCurhatListSerializer,
 )
-from .services import InputCurhatError, analisis_audio, analisis_teks
+from .services import AnalysisUnavailableError, InputCurhatError, analisis_audio, analisis_teks
 
 
 logger = logging.getLogger(__name__)
@@ -80,86 +81,50 @@ def tangani_error_curhat(error, jenis):
 
     logger.exception("Gagal memproses curhat %s", jenis)
 
-    if isinstance(error, TimeoutException) or (
-        isinstance(error, GeminiAPIError) and error.code == 504
-    ):
+    def failure(code, message, http_status):
         return Response(
-            {"success": False, "message": (
-                "Layanan AI menghentikan permintaan karena batas waktu layanan tercapai. "
-                "Ceritamu tetap tersimpan di perangkat. Silakan coba analisis lagi."
-            )},
-            status=status.HTTP_504_GATEWAY_TIMEOUT,
+            {"success": False, "code": code, "message": message}, status=http_status
         )
 
-    if isinstance(error, DatabaseError):
-        return Response(
-            {
-                "success": False,
-                "message": (
-                    "Hasil analisis belum dapat disimpan. "
-                    "Silakan coba kembali beberapa saat lagi."
-                )
-            },
-            status=status.HTTP_503_SERVICE_UNAVAILABLE
-        )
-
-    if isinstance(error, ValueError):
-        return Response(
-            {
-                "success": False,
-                "message": (
-                    "Hasil analisis AI tidak valid. "
-                    "Silakan coba kembali."
-                )
-            },
-            status=status.HTTP_502_BAD_GATEWAY
-        )
-
-    pesan_error = str(error).lower()
-
-    if any(kata in pesan_error for kata in [
-        "429",
-        "resource_exhausted",
-        "rate limit",
-        "batas penggunaan gemini",
-    ]):
-        return Response(
-            {
-                "success": False,
-                "message": (
-                    "Batas penggunaan Gemini sedang tercapai. "
-                    "Silakan coba kembali beberapa saat lagi."
-                )
-            },
-            status=status.HTTP_503_SERVICE_UNAVAILABLE
-        )
-
-    if (
-        isinstance(error, RuntimeError)
-        or "503" in pesan_error
-        or "unavailable" in pesan_error
-    ):
-        return Response(
-            {
-                "success": False,
-                "message": (
-                    "Layanan AI sedang mengalami gangguan. "
-                    "Silakan coba kembali."
-                )
-            },
-            status=status.HTTP_503_SERVICE_UNAVAILABLE
-        )
-
-    return Response(
-        {
-            "success": False,
-            "message": (
-                "Terjadi kesalahan pada server. "
-                "Silakan coba kembali."
-            )
-        },
-        status=status.HTTP_500_INTERNAL_SERVER_ERROR
+    upstream_status = (
+        error.upstream_status if isinstance(error, AnalysisUnavailableError)
+        else error.code if isinstance(error, GeminiAPIError) else None
     )
+    if isinstance(error, TimeoutException) or upstream_status in (408, 504):
+        return failure("AI_TIMEOUT", "Layanan AI belum memberikan hasil hingga batas waktu layanan tercapai. Silakan coba analisis lagi.", 504)
+    if upstream_status == 429:
+        code = error.public_code if isinstance(error, AnalysisUnavailableError) else usage_limit_code(error)
+        messages = {
+            "AI_DAILY_QUOTA": "Kuota harian layanan AI sudah tercapai. Silakan coba lagi setelah kuota tersedia kembali atau hubungi pengelola aplikasi.",
+            "AI_QUOTA_EXCEEDED": "Kuota penggunaan layanan AI sudah tercapai. Silakan hubungi pengelola aplikasi jika kendala berlanjut.",
+            "AI_RATE_LIMIT": "Batas permintaan atau jumlah data yang diproses layanan AI dalam waktu singkat sedang tercapai. Tunggu beberapa saat sebelum mencoba lagi.",
+            "AI_USAGE_LIMIT": "Batas penggunaan layanan AI sedang tercapai. Penyedia belum memberikan detail apakah batas frekuensi permintaan atau kuota. Silakan coba lagi nanti atau hubungi pengelola aplikasi.",
+        }
+        if code not in messages:
+            code = "AI_USAGE_LIMIT"
+        return failure(code, messages[code], 503)
+    if upstream_status == 503:
+        return failure("AI_BUSY", "Layanan AI sedang sibuk atau sementara tidak tersedia. Silakan coba lagi nanti.", 503)
+    if isinstance(error, RequestError):
+        return failure("AI_CONNECTION", "Server Curhat.in belum dapat terhubung ke layanan AI. Silakan coba lagi nanti.", 503)
+    if upstream_status in (400, 401, 403, 404):
+        return failure("AI_CONFIGURATION", "Konfigurasi akses layanan AI di server perlu diperiksa oleh pengelola. Silakan hubungi pengelola aplikasi.", 503)
+    if isinstance(error, GeminiAPIError):
+        return failure("AI_UPSTREAM_ERROR", "Layanan AI mengalami kesalahan saat memproses analisis. Silakan coba lagi nanti.", 502)
+    if isinstance(error, DatabaseError):
+        return failure("SAVE_FAILED", "Hasil analisis belum dapat disimpan ke database. Silakan coba lagi nanti.", 503)
+    if isinstance(error, ValueError):
+        return failure("AI_INVALID_RESPONSE", "Hasil analisis AI tidak valid atau belum lengkap. Silakan coba analisis lagi.", 502)
+
+    # Kompatibilitas dengan pesan internal lama; kode upstream diprioritaskan.
+    pesan_error = str(error).lower()
+    if "gemini_api_key" in pesan_error:
+        return failure("AI_CONFIGURATION", "Konfigurasi akses layanan AI di server belum lengkap. Silakan hubungi pengelola aplikasi.", 503)
+    if "batas penggunaan gemini" in pesan_error:
+        return failure("AI_USAGE_LIMIT", "Batas penggunaan layanan AI sedang tercapai. Jenis batasnya belum dapat dipastikan. Silakan coba lagi nanti atau hubungi pengelola aplikasi.", 503)
+    if isinstance(error, RuntimeError):
+        return failure("SERVICE_UNAVAILABLE", "Layanan analisis sementara tidak tersedia. Penyebab pastinya belum dapat dipastikan oleh aplikasi. Silakan coba lagi nanti.", 503)
+    return failure("SERVER_ERROR", "Server Curhat.in mengalami kesalahan saat memproses analisis. Silakan coba lagi atau hubungi pengelola jika berulang.", 500)
 
 
 # =========================================================
@@ -242,6 +207,21 @@ def curhat_audio(request):
             status=status.HTTP_400_BAD_REQUEST
         )
 
+    browser_mode = request.data.get("browser_recording") == "1"
+    if browser_mode:
+        from .browser_audio import siapkan_audio_browser
+        try:
+            file_audio = siapkan_audio_browser(
+                request.FILES.getlist("audio"), request.data.get("recording_name", "curhat-browser.m4a")
+            )
+        except InputCurhatError as error:
+            return Response({"success": False, "message": str(error)}, status=400)
+        except RuntimeError:
+            logger.exception("Penyiapan rekaman browser gagal")
+            return Response({"success": False, "code": "AUDIO_PREPARATION_FAILED", "message": "Server belum berhasil menyiapkan rekaman browser untuk analisis. Rekamanmu tetap tersimpan. Silakan coba lagi nanti."}, status=503)
+    elif len(request.FILES.getlist("audio")) > 1:
+        return Response({"success": False, "message": "Pengiriman rekaman tidak valid."}, status=400)
+
     # Validasi ekstensi, MIME upload, lalu isi file sebenarnya di bawah.
     mime_type = (file_audio.content_type or "").split(";")[0].strip().lower()
     if not file_audio.name.lower().endswith(".m4a") or mime_type not in AUDIO_PARSERS:
@@ -287,6 +267,9 @@ def curhat_audio(request):
             },
             status=status.HTTP_400_BAD_REQUEST,
         )
+
+    if browser_mode and durasi_audio < 180:
+        return Response({"success": False, "message": "Rekaman minimal 3 menit. Tekan Lanjut untuk meneruskan ceritamu."}, status=400)
 
     if durasi_audio > MAX_AUDIO_DURATION:
         return Response(

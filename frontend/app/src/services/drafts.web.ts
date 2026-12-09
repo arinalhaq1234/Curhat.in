@@ -1,9 +1,11 @@
 import { getAccessToken } from './session';
 import { getCurhatHistory, getCurhatHistoryDetail } from './api';
+import { notifyDraftChange } from './browserDraftEvents';
 
 export type Draft = {
   kind: 'text' | 'audio'; text?: string; uri?: string; duration?: number;
   revision: number; baseline?: number[]; uploadName?: string;
+  segments?: { uri: string; duration: number }[];
 };
 export async function draftOwner() {
   const token = await getAccessToken();
@@ -43,12 +45,14 @@ export function writeDraft(owner: string, value: Omit<Draft, 'revision'>): Draft
   const revision = previous ? previous.revision + 1 : Date.now();
   const draft = { ...value, revision };
   store.setItem(key(owner, value.kind, revision % 2), JSON.stringify(draft));
+  notifyDraftChange(owner);
   return draft;
 }
 export function removeDraft(owner: string, kind: Draft['kind']) {
   const store = storage();
   if (!store) return;
   for (const slot of [0, 1]) store.removeItem(key(owner, kind, slot));
+  notifyDraftChange(owner);
 }
 export function validAnalysis(result: any): boolean {
   return !!result && typeof result === 'object' && !Array.isArray(result) &&

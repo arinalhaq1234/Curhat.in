@@ -1,5 +1,6 @@
 import { draftOwner, readDraft, writeDraft, removeDraft, prepareAnalysis } from '@/services/drafts';
 import AnalysisWaiting from '@/components/analysis-waiting';
+import { AudioSegment, combineSavedAudio } from '@/services/audioSegments';
 
 import { router, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -10,6 +11,7 @@ import {
   AppState,
   BackHandler,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -68,6 +70,8 @@ export default function CurhatAudioScreen() {
   const [deleteConfirmationVisible, setDeleteConfirmationVisible] = useState(false);
   const [waveform, setWaveform] = useState<number[]>(Array(31).fill(0.04));
   const [previewUri, setPreviewUri] = useState<string | null>(null);
+  const previousSegmentsRef = useRef<AudioSegment[]>([]);
+  const recordingOffsetRef = useRef(0);
 
   const audioRecorder = useAudioRecorder(
     {
@@ -138,11 +142,22 @@ export default function CurhatAudioScreen() {
        ownerRef.current = owner;
        const draft = readDraft(owner, 'audio');
        if (draft?.uri && new File(draft.uri).exists) {
-         setRecordingUri(draft.uri);
-         setRecordedDuration(draft.duration ?? 0);
-         setFileSize(new File(draft.uri).size);
+         const recovered = Platform.OS === 'android'
+           ? await combineSavedAudio(draft.segments?.length ? draft.segments : [{ uri: draft.uri, duration: draft.duration ?? 0 }])
+           : { uri: draft.uri, duration: draft.duration ?? 0, size: new File(draft.uri).size };
+         if (!active) return;
+         writeDraft(owner, { ...draft, uri: recovered.uri, duration: recovered.duration, segments: undefined });
+         setRecordingUri(recovered.uri);
+         setRecordedDuration(recovered.duration);
+         setFileSize(recovered.size);
+         previousSegmentsRef.current = [];
+         recordingOffsetRef.current = 0;
+         latestDurationRef.current = 0;
          phaseRef.current = 'finished';
-         const playable = await runPlayer(player => player.replace({ uri: draft.uri! }));
+         setHasActiveRecording(false);
+         setIsPaused(false);
+         setError('');
+         const playable = await runPlayer(player => player.replace({ uri: recovered.uri }));
          if (!active) return;
          if (!playable) setError('Pemutar belum tersedia. Rekaman tetap tersimpan dan bisa dikirim untuk analisis.');
          setRetryAnalysis(!!draft.baseline);
@@ -167,6 +182,8 @@ export default function CurhatAudioScreen() {
   // Ref berubah langsung, sehingga handler dengan state React lama tetap aman.
   const phaseRef = useRef<'idle' | 'recording' | 'paused' | 'finished'>('idle');
   const stopAtLimitRef = useRef<() => Promise<unknown>>(async () => {});
+  const leavingRef = useRef(false);
+  const handleBackRef = useRef<() => Promise<void>>(async () => {});
 
   const isRecording = recorderState.isRecording;
   const isPlaying = playerStatus.playing;
@@ -181,11 +198,13 @@ export default function CurhatAudioScreen() {
     recorderState.durationMillis, recorderState.metering]);
 
   useEffect(() => {
-    const subscription = BackHandler.addEventListener('hardwareBackPress', () =>
-      loading || submittingRef.current || hasActiveRecording
-    );
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (!focusedRef.current) return false;
+      void handleBackRef.current();
+      return true;
+    });
     return () => subscription.remove();
-  }, [loading, hasActiveRecording]);
+  }, []);
 
   // MENYIMPAN DURASI SAAT REKAMAN DIJEDA
   useEffect(() => {
@@ -200,8 +219,10 @@ export default function CurhatAudioScreen() {
   useEffect(() => {
      if (!hasActiveRecording || !ownerRef.current || !audioRecorder.uri) return;
      try {
+       const segmentDuration = Math.max(latestDurationRef.current, recorderState.durationMillis);
        writeDraft(ownerRef.current, { kind: 'audio', uri: audioRecorder.uri,
-         duration: Math.min(MAX_DURATION_MS, Math.max(latestDurationRef.current, recorderState.durationMillis)) });
+         duration: Math.min(MAX_DURATION_MS, recordingOffsetRef.current + segmentDuration),
+         segments: [...previousSegmentsRef.current, { uri: audioRecorder.uri, duration: segmentDuration }] });
      } catch { setError('Draft belum dapat disimpan. Jangan tutup aplikasi; periksa ruang penyimpanan.'); }
    }, [hasActiveRecording, recorderState.durationMillis]);
 
@@ -209,7 +230,7 @@ export default function CurhatAudioScreen() {
     ? Math.min(recordedDuration, MAX_DURATION_MS)
     : recordedDuration;
   const currentDuration = hasActiveRecording
-    ? Math.max(
+    ? recordingOffsetRef.current + Math.max(
         latestDurationRef.current,
         audioRecorder.getStatus().durationMillis
       )
@@ -259,7 +280,7 @@ export default function CurhatAudioScreen() {
   };
 
   // MULAI REKAMAN / REKAM ULANG
-  const startRecording = async () => {
+  const startRecording = async (append = false) => {
     if (
       !draftReady ||
       processingRef.current ||
@@ -271,6 +292,10 @@ export default function CurhatAudioScreen() {
       return;
     }
 
+    if (append && (Platform.OS !== 'android' || !recordingUri ||
+        !/\.aac$/i.test(recordingUri) || recordedDuration >= MAX_DURATION_MS)) return;
+    const savedSegments: AudioSegment[] = append && recordingUri
+      ? [{ uri: recordingUri, duration: recordedDuration }] : [];
     processingRef.current = true;
     setLoading(true);
     setError('');
@@ -302,15 +327,21 @@ export default function CurhatAudioScreen() {
       // Mulai native dahulu; jika gagal, file rekaman sebelumnya tetap tersedia.
       await audioRecorder.record();
       startedForAttempt = true;
+      phaseRef.current = 'recording';
+      previousSegmentsRef.current = savedSegments;
+      recordingOffsetRef.current = savedSegments.reduce((total, segment) => total + segment.duration, 0);
+      latestDurationRef.current = 0;
        if (ownerRef.current && audioRecorder.uri) {
-         writeDraft(ownerRef.current, { kind: 'audio', uri: audioRecorder.uri, duration: 0 });
+         writeDraft(ownerRef.current, { kind: 'audio', uri: audioRecorder.uri,
+           duration: recordingOffsetRef.current,
+           segments: [...savedSegments, { uri: audioRecorder.uri, duration: 0 }] });
        }
       phaseRef.current = 'recording';
       setHasActiveRecording(true);
       setIsPaused(false);
 
       // Rekaman lama diganti hanya saat rekaman baru berhasil dimulai.
-      if (recordingUri) {
+      if (recordingUri && !append) {
         removeAudioFile(recordingUri);
       }
 
@@ -394,7 +425,7 @@ export default function CurhatAudioScreen() {
     processingRef.current = true;
     try {
       const status = audioRecorder.getStatus();
-      if (status.durationMillis >= MAX_DURATION_MS) {
+      if (recordingOffsetRef.current + Math.max(latestDurationRef.current, status.durationMillis) >= MAX_DURATION_MS) {
         processingRef.current = false;
         await stopRecording(true, true);
         return;
@@ -439,7 +470,7 @@ export default function CurhatAudioScreen() {
       return;
     }
 
-    const measuredDuration = Math.max(
+    const measuredDuration = recordingOffsetRef.current + Math.max(
       latestDurationRef.current,
       audioRecorder.getStatus().durationMillis
     );
@@ -464,7 +495,10 @@ export default function CurhatAudioScreen() {
 
     try {
       await clearPreview();
-      await audioRecorder.stop();
+      const nativeStatus = audioRecorder.getStatus();
+      if (Platform.OS !== 'android' || nativeStatus.canRecord || nativeStatus.isRecording) {
+        await audioRecorder.stop();
+      }
       phaseRef.current = 'finished';
       setHasActiveRecording(false);
       setIsPaused(false);
@@ -481,13 +515,17 @@ export default function CurhatAudioScreen() {
         throw new Error('File rekaman tidak tersedia.');
       }
 
-      const size = file.size;
-
+      const combined = Platform.OS === 'android'
+        ? await combineSavedAudio([...previousSegmentsRef.current, { uri, duration: Math.max(0, duration - recordingOffsetRef.current) }])
+        : { uri, duration, size: file.size };
+      const size = combined.size;
       if (!ownerRef.current) throw new Error('Identitas akun belum tersedia.');
-       writeDraft(ownerRef.current, { kind: 'audio', uri, duration });
-       setRecordingUri(uri);
-      setRecordedDuration(duration);
+      writeDraft(ownerRef.current, { kind: 'audio', uri: combined.uri, duration: combined.duration });
+      setRecordingUri(combined.uri);
+      setRecordedDuration(combined.duration);
       setFileSize(size);
+      previousSegmentsRef.current = [];
+      recordingOffsetRef.current = 0;
 
       setHasActiveRecording(false);
       setIsPaused(false);
@@ -497,7 +535,7 @@ export default function CurhatAudioScreen() {
         playsInSilentMode: true,
       });
 
-      const playable = await runPlayer(player => player.replace({ uri }));
+      const playable = await runPlayer(player => player.replace({ uri: combined.uri }));
       if (!playable && focusedRef.current) {
         setError('Pemutar belum tersedia. Rekaman tetap tersimpan dan bisa dikirim untuk analisis.');
       }
@@ -509,12 +547,12 @@ export default function CurhatAudioScreen() {
           'Ukuran rekaman melebihi 15 MB. Silakan rekam ulang.'
         );
       }
-      return { uri, duration, size };
+      return { uri: combined.uri, duration: combined.duration, size };
     } catch (err) {
       console.log('AUDIO STOP ERROR:', err);
 
       setError(
-        'Gagal menyimpan rekaman. Silakan coba lagi.'
+        err instanceof Error ? err.message : 'Gagal menyimpan rekaman. Silakan coba lagi.'
       );
     } finally {
       setLoading(false);
@@ -535,7 +573,7 @@ export default function CurhatAudioScreen() {
     const checkLimit = () => {
       if (!active || phaseRef.current === 'finished' || phaseRef.current === 'idle') return;
       try {
-        const duration = Math.max(latestDurationRef.current, audioRecorder.getStatus().durationMillis);
+        const duration = recordingOffsetRef.current + Math.max(latestDurationRef.current, audioRecorder.getStatus().durationMillis);
         if (duration >= MAX_DURATION_MS && !stoppingRef.current &&
             !processingRef.current && !submittingRef.current) {
           void stopAtLimitRef.current();
@@ -547,7 +585,20 @@ export default function CurhatAudioScreen() {
     checkLimit();
     const watchdog = setInterval(checkLimit, 250);
     const subscription = AppState.addEventListener('change', state => {
-      if (state === 'active') checkLimit();
+      if (state === 'active') {
+        checkLimit();
+        try {
+          const status = audioRecorder.getStatus();
+          if (Platform.OS === 'android' && !processingRef.current && !submittingRef.current &&
+              phaseRef.current !== 'finished' && phaseRef.current !== 'idle') {
+            if (!status.canRecord && !status.isRecording) void stopRecording(true);
+            else {
+              phaseRef.current = status.isRecording ? 'recording' : 'paused';
+              setIsPaused(!status.isRecording);
+            }
+          }
+        } catch { /* Recorder dapat dilepas oleh OS saat aplikasi ditutup. */ }
+      }
     });
     return () => { active = false; clearInterval(watchdog); subscription.remove(); };
   }, [hasActiveRecording, audioRecorder]);
@@ -610,14 +661,20 @@ export default function CurhatAudioScreen() {
             throw new Error('Preview rekaman yang masih bisa dilanjutkan belum tersedia pada format ini.');
           }
           setLoading(true);
-          const snapshot = new File(Paths.cache, `curhat-preview-${Date.now()}.aac`);
-          try {
-            await new File(originalUri).copy(snapshot);
-          } catch (error) {
-            removeAudioFile(snapshot.uri);
-            throw error;
+          if (previousSegmentsRef.current.length) {
+            const snapshot = await combineSavedAudio([...previousSegmentsRef.current,
+              { uri: originalUri, duration: latestDurationRef.current }]);
+            sourceUri = snapshot.uri;
+          } else {
+            const snapshot = new File(Paths.cache, `curhat-preview-${Date.now()}.aac`);
+            try {
+              await new File(originalUri).copy(snapshot);
+            } catch (error) {
+              removeAudioFile(snapshot.uri);
+              throw error;
+            }
+            sourceUri = snapshot.uri;
           }
-          sourceUri = snapshot.uri;
           previewUriRef.current = sourceUri;
           setPreviewUri(sourceUri);
           const previewSource = sourceUri;
@@ -717,6 +774,9 @@ export default function CurhatAudioScreen() {
       latestDurationRef.current = 0;
       stoppingRef.current = false;
       phaseRef.current = 'idle';
+      for (const segment of previousSegmentsRef.current) removeAudioFile(segment.uri);
+      previousSegmentsRef.current = [];
+      recordingOffsetRef.current = 0;
       if (ownerRef.current) removeDraft(ownerRef.current, 'audio');
       setWaveform(Array(31).fill(0.04));
     } catch (err) {
@@ -761,7 +821,7 @@ export default function CurhatAudioScreen() {
         setError('Tekan Stop atau Jeda terlebih dahulu sebelum mengirim.');
         return;
       }
-      if (audioRecorder.getStatus().durationMillis < MIN_DURATION_MS) {
+      if (recordingOffsetRef.current + Math.max(latestDurationRef.current, audioRecorder.getStatus().durationMillis) < MIN_DURATION_MS) {
         setError('Rekaman minimal 3 menit. Tekan Lanjut untuk meneruskan ceritamu.');
         return;
       }
@@ -956,23 +1016,23 @@ export default function CurhatAudioScreen() {
 
       if (isConnectionError) {
         setError(
-          formatCurhatFailure(message, err?.status, true)
+          formatCurhatFailure(message, err?.status, true, err?.code)
         );
       } else if (err?.status === 400) {
         setError(formatAudioWarning(message));
       } else if (err?.status === 413) {
         setError(
-          formatCurhatFailure(message, err.status, true)
+          formatCurhatFailure(message, err?.status, true, err?.code)
         );
       } else if (err?.status === 403) {
-        setError(formatCurhatFailure(message, err.status, true));
+        setError(formatCurhatFailure(message, err?.status, true, err?.code));
       } else if (err?.status === 429) {
         setError(
-          formatCurhatFailure(message, err.status, true)
+          formatCurhatFailure(message, err?.status, true, err?.code)
         );
       } else if (err?.status === 500) {
         setError(
-          formatCurhatFailure(message, err.status, true)
+          formatCurhatFailure(message, err?.status, true, err?.code)
         );
       } else if (
         err?.status === 502 ||
@@ -980,7 +1040,7 @@ export default function CurhatAudioScreen() {
         err?.status === 504
       ) {
         setError(
-          formatCurhatFailure(message, err.status, true)
+          formatCurhatFailure(message, err?.status, true, err?.code)
         );
       } else {
         setError(
@@ -998,16 +1058,41 @@ export default function CurhatAudioScreen() {
     }
   };
 
-  const handleBack = () => {
+  const handleBack = async () => {
     if (
-      !hasActiveRecording &&
-      !loading &&
-      !submittingRef.current
-    ) {
-      void pausePlayer();
-      router.back();
+      !focusedRef.current || leavingRef.current || loading ||
+      processingRef.current || stoppingRef.current || submittingRef.current ||
+      phaseRef.current === 'recording' ||
+      (hasActiveRecording && phaseRef.current !== 'paused')
+    ) return;
+
+    leavingRef.current = true;
+    try {
+      if (hasActiveRecording) {
+        // Syarat 3 menit hanya untuk mengirim, bukan menyimpan lalu meninggalkan.
+        const saved = await stopRecording(true);
+        if (!saved) return;
+      } else if (recordingUri) {
+        const owner = ownerRef.current;
+        if (!owner || !new File(recordingUri).exists) {
+          throw new Error('Draft rekaman belum dapat dipastikan tersimpan. Buka kembali rekaman atau coba lagi.');
+        }
+        const previous = readDraft(owner, 'audio');
+        writeDraft(owner, { ...(previous?.uri === recordingUri ? previous : {}),
+          kind: 'audio', uri: recordingUri, duration: recordedDuration });
+      } else if (phaseRef.current === 'finished') {
+        throw new Error('Draft rekaman belum selesai disimpan. Coba kembali setelah penyimpanan berhasil.');
+      }
+      await pausePlayer();
+      if (focusedRef.current) router.replace('/home');
+    } catch (caught) {
+      if (focusedRef.current) setError(caught instanceof Error ? caught.message : 'Draft rekaman belum dapat disimpan. Silakan coba lagi.');
+    } finally {
+      leavingRef.current = false;
     }
   };
+
+  useLayoutEffect(() => { handleBackRef.current = handleBack; });
 
   const canSendPausedRecording = hasActiveRecording && isPaused &&
     currentDuration >= MIN_DURATION_MS && currentDuration <= MAX_DURATION_MS;
@@ -1034,6 +1119,8 @@ export default function CurhatAudioScreen() {
       : 0;
 
   const hasFinishedRecording = recordingUri !== null && !hasActiveRecording;
+  const canContinueSaved = Platform.OS === 'android' && hasFinishedRecording &&
+    /\.aac$/i.test(recordingUri ?? '') && finalDuration < MAX_DURATION_MS && (fileSize ?? 0) < MAX_FILE_SIZE;
   const canListenWhilePaused = hasActiveRecording && isPaused && currentDuration >= MIN_DURATION_MS;
   const canCancel = !loading && (!hasActiveRecording || isPaused);
   const statusLabel = hasActiveRecording
@@ -1041,7 +1128,9 @@ export default function CurhatAudioScreen() {
     : hasFinishedRecording
       ? recordedDuration >= MAX_DURATION_MS
         ? 'Batas 10 menit tercapai. Silakan kirim rekaman.'
-        : 'Rekaman siap dikirim'
+        : recordedDuration < MIN_DURATION_MS
+          ? 'Rekaman tersimpan. Lanjutkan hingga minimal 3 menit.'
+          : 'Rekaman siap dikirim'
       : 'Siap mendengarkan ceritamu';
 
   return (
@@ -1058,7 +1147,7 @@ export default function CurhatAudioScreen() {
         <Pressable
           style={styles.backButton}
           onPress={handleBack}
-          disabled={loading || hasActiveRecording}
+          disabled={loading || submitting || (hasActiveRecording && !isPaused)}
           accessibilityLabel="Kembali"
           accessibilityRole="button"
         >
@@ -1147,26 +1236,26 @@ export default function CurhatAudioScreen() {
           </View>
 
           <View style={styles.controlItem}>
-            {!hasFinishedRecording && (
+            {(!hasFinishedRecording || canContinueSaved) && (
               <>
             <Pressable
               style={[
                 styles.controlButton,
-                (loading || !hasActiveRecording) && styles.disabledButton,
+                (loading || (!hasActiveRecording && !canContinueSaved)) && styles.disabledButton,
               ]}
-              onPress={handleRecordButton}
-              disabled={loading || !hasActiveRecording}
-              accessibilityLabel={isPaused ? 'Lanjutkan rekaman' : 'Jeda rekaman'}
+              onPress={canContinueSaved ? () => void startRecording(true) : handleRecordButton}
+              disabled={loading || (!hasActiveRecording && !canContinueSaved)}
+              accessibilityLabel={canContinueSaved ? 'Lanjutkan rekaman tersimpan' : isPaused ? 'Lanjutkan rekaman' : 'Jeda rekaman'}
               accessibilityRole="button"
             >
               <Ionicons
-                name={isPaused ? 'play' : 'pause'}
+                name={canContinueSaved || isPaused ? 'play' : 'pause'}
                 size={23}
                 color="#7D7987"
               />
             </Pressable>
             <Text style={styles.controlLabel}>
-              {isPaused ? 'Lanjut' : 'Jeda'}
+              {canContinueSaved || isPaused ? 'Lanjut' : 'Jeda'}
             </Text>
               </>
             )}
